@@ -177,3 +177,42 @@ class PreviewConfirmRequest(StrictModel):
     @classmethod
     def _note(cls, value: str | None) -> str | None:
         return value or None
+
+
+# ---------------------------------------------------------------------------
+# Logical-slot long-transaction drill
+# ---------------------------------------------------------------------------
+
+
+class DrillXactRequest(StrictModel):
+    """First change / commit / abort of a drill transaction."""
+
+    xid: str = Field(description="事务编号，例如 102400；同一事务首条变更只能录入一次")
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("xid")
+    @classmethod
+    def _xid(cls, value: str) -> str:
+        return _check_name(value, "事务编号 xid")
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, value: str | None) -> str | None:
+        return value or None
+
+
+class DrillFeedbackRequest(StrictModel):
+    """Subscriber feedback advancing confirmed_flush_lsn to a commit point."""
+
+    confirmed_flush_lsn: str = Field(description="必须是某笔已提交事务的提交位点，且晚于当前确认位点")
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("confirmed_flush_lsn")
+    @classmethod
+    def _lsn(cls, value: str) -> str:
+        return _lsn_value(value)
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, value: str | None) -> str | None:
+        return value or None

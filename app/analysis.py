@@ -31,7 +31,7 @@ def load_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         for row in conn.execute(
             """
             SELECT name, slot_type, restart_lsn, confirmed_flush_lsn, active, disabled,
-                   wal_status, plugin, note, updated_at
+                   wal_status, plugin, note, updated_at, drill_managed
             FROM slots ORDER BY name
             """
         )
@@ -45,12 +45,28 @@ def load_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
             """
         )
     ]
+    drill_row = conn.execute("SELECT slot_name, started_at, active FROM drill_state WHERE id = 1").fetchone()
+    drill_xacts = [
+        dict(row)
+        for row in conn.execute(
+            """
+            SELECT xid, status, first_change_lsn, commit_lsn, created_at, updated_at
+            FROM drill_xacts ORDER BY first_change_lsn, xid
+            """
+        )
+    ]
     return {
         "wal_boundary_lsn": int(cluster["wal_boundary_lsn"]),
         "revision": int(cluster["revision"]),
         "updated_at": int(cluster["updated_at"]),
         "slots": slots,
         "subscriptions": subscriptions,
+        "drill": {
+            "active": bool(drill_row["active"]) if drill_row is not None else False,
+            "slot_name": drill_row["slot_name"] if drill_row is not None else None,
+            "started_at": int(drill_row["started_at"]) if drill_row is not None else None,
+            "xacts": drill_xacts,
+        },
     }
 
 
@@ -71,6 +87,7 @@ def _fingerprint_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "active": int(s["active"]),
                 "disabled": int(s["disabled"]),
                 "wal_status": s["wal_status"],
+                "drill_managed": int(s.get("drill_managed", 0)),
             }
             for s in snapshot["slots"]
         ],
@@ -119,7 +136,15 @@ def diff_snapshots(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, A
         (
             "slot",
             "slots",
-            ("slot_type", "restart_lsn", "confirmed_flush_lsn", "active", "disabled", "wal_status"),
+            (
+                "slot_type",
+                "restart_lsn",
+                "confirmed_flush_lsn",
+                "active",
+                "disabled",
+                "wal_status",
+                "drill_managed",
+            ),
         ),
         ("subscription", "subscriptions", ("slot_name", "status", "confirmed_lsn")),
     ):
@@ -134,7 +159,8 @@ def diff_snapshots(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, A
                 changes.append({"kind": kind, "name": name, "field": None, "before": "removed", "after": None})
                 continue
             for field in fields:
-                left, right = before[field], after[field]
+                # ``.get`` tolerates snapshots stored before a field existed.
+                left, right = before.get(field), after.get(field)
                 if left != right:
                     changes.append(
                         {
@@ -153,6 +179,67 @@ def diff_snapshots(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, A
 # ---------------------------------------------------------------------------
 
 
+def compute_drill_retention(
+    xacts: list[dict[str, Any]], confirmed_flush_lsn: int, boundary: int
+) -> dict[str, Any]:
+    """Retention rule for the drill's unsubscribed active logical slot.
+
+    Restart (the WAL position the slot may not pass) is the minimum of:
+
+    * the subscriber's ``confirmed_flush_lsn``; and
+    * the first-change LSN of every transaction that is still **open**, or
+      **committed but not yet covered by a flush confirmation**.
+
+    Aborted transactions never pin WAL: their changes are decoded as
+    rollbacks and the slot can discard them.  The rule mirrors PostgreSQL,
+    where restart_lsn only moves past a transaction once it has a final
+    status (commit/abort) *and* that outcome has been flushed to the client.
+
+    Everything is derived from one transaction row per xid -- the record
+    stream is never replayed.
+    """
+    confirmed_flush_lsn = int(confirmed_flush_lsn)
+    candidates: list[dict[str, Any]] = []
+    for xact in xacts:
+        status = xact["status"]
+        first = int(xact["first_change_lsn"])
+        if status == "aborted":
+            continue
+        if status == "committed" and int(xact["commit_lsn"]) <= confirmed_flush_lsn:
+            # The commit has already been confirmed; nothing remains pinned.
+            continue
+        candidates.append(
+            {
+                "xid": xact["xid"],
+                "status": status,
+                "first_change_lsn": first,
+                "commit_lsn": int(xact["commit_lsn"]) if xact["commit_lsn"] is not None else None,
+                "pin_lsn": first,
+            }
+        )
+
+    if candidates:
+        restart_lsn = min(confirmed_flush_lsn, min(c["pin_lsn"] for c in candidates))
+    else:
+        restart_lsn = confirmed_flush_lsn
+
+    # LSNs are unique positions, so at most one candidate sits exactly on the
+    # restart point; those transactions are the ones actually blocking WAL
+    # recycling.
+    blockers = [c for c in candidates if c["pin_lsn"] == restart_lsn]
+    return {
+        "restart_lsn": int(restart_lsn),
+        "confirmed_flush_lsn": confirmed_flush_lsn,
+        "retention_candidates": sorted(candidates, key=lambda c: (c["pin_lsn"], c["xid"])),
+        "blocking_xacts": sorted(blockers, key=lambda c: c["xid"]),
+        "open_count": sum(1 for c in candidates if c["status"] == "open"),
+        "unconfirmed_committed_count": sum(
+            1 for c in candidates if c["status"] == "committed"
+        ),
+        "retained_bytes": max(0, int(boundary) - int(restart_lsn)),
+    }
+
+
 def subscriptions_by_slot(snapshot: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for sub in snapshot["subscriptions"]:
@@ -161,7 +248,12 @@ def subscriptions_by_slot(snapshot: dict[str, Any]) -> dict[str, list[dict[str, 
     return grouped
 
 
-def slot_view(slot: dict[str, Any], boundary: int, subs: list[dict[str, Any]]) -> dict[str, Any]:
+def slot_view(
+    slot: dict[str, Any],
+    boundary: int,
+    subs: list[dict[str, Any]],
+    drill_retention: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     restart = int(slot["restart_lsn"])
     confirmed = slot["confirmed_flush_lsn"]
     confirmed = int(confirmed) if confirmed is not None else None
@@ -204,7 +296,7 @@ def slot_view(slot: dict[str, Any], boundary: int, subs: list[dict[str, Any]]) -
         )
 
     eligible = not blocking
-    return {
+    view: dict[str, Any] = {
         "name": slot["name"],
         "slot_type": slot["slot_type"],
         "plugin": slot["plugin"],
@@ -212,10 +304,15 @@ def slot_view(slot: dict[str, Any], boundary: int, subs: list[dict[str, Any]]) -
         "wal_status": slot["wal_status"],
         "active": bool(slot["active"]),
         "disabled": bool(slot["disabled"]),
+        "drill_managed": bool(slot.get("drill_managed", 0)),
         "restart_lsn": format_lsn(restart),
         "confirmed_flush_lsn": format_lsn(confirmed) if confirmed is not None else None,
         "occupancy": {
-            "source": "restart_lsn",
+            "source": (
+                "drill_transactions_or_feedback"
+                if drill_retention is not None
+                else "restart_lsn"
+            ),
             "retention_lsn": format_lsn(restart),
             "retained_bytes": retained_bytes,
             "retained_human": human_bytes(retained_bytes),
@@ -240,6 +337,32 @@ def slot_view(slot: dict[str, Any], boundary: int, subs: list[dict[str, Any]]) -
         "_restart_raw": restart,
         "_confirmed_raw": confirmed,
     }
+    if drill_retention is not None:
+        view["drill"] = {
+            "blocking_xacts": [
+                {
+                    "xid": c["xid"],
+                    "status": c["status"],
+                    "first_change_lsn": format_lsn(c["first_change_lsn"]),
+                    "commit_lsn": format_lsn(c["commit_lsn"]) if c["commit_lsn"] is not None else None,
+                }
+                for c in drill_retention["blocking_xacts"]
+            ],
+            "retention_candidates": [
+                {
+                    "xid": c["xid"],
+                    "status": c["status"],
+                    "first_change_lsn": format_lsn(c["first_change_lsn"]),
+                    "commit_lsn": format_lsn(c["commit_lsn"]) if c["commit_lsn"] is not None else None,
+                    "pin_lsn": format_lsn(c["pin_lsn"]),
+                    "pins_restart": c["pin_lsn"] == drill_retention["restart_lsn"],
+                }
+                for c in drill_retention["retention_candidates"]
+            ],
+            "open_count": drill_retention["open_count"],
+            "unconfirmed_committed_count": drill_retention["unconfirmed_committed_count"],
+        }
+    return view
 
 
 def reclaim_estimate(
@@ -294,16 +417,26 @@ def build_inventory_view(
     boundary = snapshot["wal_boundary_lsn"]
     grouped = subscriptions_by_slot(snapshot)
     pending_map = pending_map or {}
+    drill = snapshot.get("drill") or {"active": False, "slot_name": None, "xacts": []}
+    drill_slot = next(
+        (s for s in snapshot["slots"] if s["name"] == drill.get("slot_name")), None
+    )
+    drill_retention = None
+    if drill.get("active") and drill_slot is not None:
+        drill_retention = compute_drill_retention(
+            drill["xacts"], int(drill_slot["confirmed_flush_lsn"]), boundary
+        )
     views = []
     for slot in snapshot["slots"]:
-        view = slot_view(slot, boundary, grouped.get(slot["name"], []))
+        retention = drill_retention if drill_slot is not None and slot["name"] == drill_slot["name"] else None
+        view = slot_view(slot, boundary, grouped.get(slot["name"], []), retention)
         view["pending_cleanup"] = pending_map.get(slot["name"])
         views.append(view)
     estimate = reclaim_estimate(views, boundary, selected=None)
     for view in views:
         view.pop("_restart_raw", None)
         view.pop("_confirmed_raw", None)
-    return {
+    doc = {
         "revision": snapshot["revision"],
         "wal_boundary_lsn": format_lsn(boundary),
         "slots": views,
@@ -329,6 +462,51 @@ def build_inventory_view(
         ],
         "generated_at": utc_now(),
     }
+    if drill.get("active"):
+        doc["drill"] = _drill_summary(drill, drill_retention, boundary)
+    return doc
+
+
+def _drill_summary(
+    drill: dict[str, Any], retention: dict[str, Any] | None, boundary: int
+) -> dict[str, Any]:
+    """Drill block embedded in the inventory; restart is shared with the plan."""
+    xacts = [
+        {
+            "xid": x["xid"],
+            "status": x["status"],
+            "first_change_lsn": format_lsn(int(x["first_change_lsn"])),
+            "commit_lsn": format_lsn(int(x["commit_lsn"])) if x["commit_lsn"] is not None else None,
+        }
+        for x in drill["xacts"]
+    ]
+    summary: dict[str, Any] = {
+        "active": True,
+        "slot_name": drill["slot_name"],
+        "started_at": drill["started_at"],
+        "wal_boundary_lsn": format_lsn(boundary),
+        "transactions": xacts,
+        "open_count": sum(1 for x in drill["xacts"] if x["status"] == "open"),
+        "committed_count": sum(1 for x in drill["xacts"] if x["status"] == "committed"),
+        "aborted_count": sum(1 for x in drill["xacts"] if x["status"] == "aborted"),
+    }
+    if retention is not None:
+        summary["retention"] = {
+            "restart_lsn": format_lsn(retention["restart_lsn"]),
+            "confirmed_flush_lsn": format_lsn(retention["confirmed_flush_lsn"]),
+            "retained_bytes": retention["retained_bytes"],
+            "retained_human": human_bytes(retention["retained_bytes"]),
+            "blocking_xacts": [
+                {
+                    "xid": c["xid"],
+                    "status": c["status"],
+                    "first_change_lsn": format_lsn(c["first_change_lsn"]),
+                    "commit_lsn": format_lsn(c["commit_lsn"]) if c["commit_lsn"] is not None else None,
+                }
+                for c in retention["blocking_xacts"]
+            ],
+        }
+    return summary
 
 
 def build_cleanup_plan(
@@ -337,13 +515,22 @@ def build_cleanup_plan(
     boundary = snapshot["wal_boundary_lsn"]
     grouped = subscriptions_by_slot(snapshot)
     by_name = {s["name"]: s for s in snapshot["slots"]}
-    views = [
-        slot_view(by_name[name], boundary, grouped.get(name, []))
-        for name in selected_names
-        if name in by_name
-    ]
+    drill = snapshot.get("drill") or {"active": False, "slot_name": None, "xacts": []}
+    drill_slot = by_name.get(drill.get("slot_name") or "")
+    drill_retention = None
+    if drill.get("active") and drill_slot is not None:
+        drill_retention = compute_drill_retention(
+            drill["xacts"], int(drill_slot["confirmed_flush_lsn"]), boundary
+        )
+
+    def _view(name: str) -> dict[str, Any]:
+        slot = by_name[name]
+        retention = drill_retention if drill_slot is not None and name == drill_slot["name"] else None
+        return slot_view(slot, boundary, grouped.get(name, []), retention)
+
+    views = [_view(name) for name in selected_names if name in by_name]
     estimate = reclaim_estimate(
-        [slot_view(s, boundary, grouped.get(s["name"], [])) for s in snapshot["slots"]],
+        [_view(s["name"]) for s in snapshot["slots"]],
         boundary,
         selected=set(selected_names),
     )

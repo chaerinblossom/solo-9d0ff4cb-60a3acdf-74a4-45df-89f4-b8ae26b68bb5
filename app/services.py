@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 import uuid
 from typing import Any
 
-from . import db
+from . import db, drill
 from .analysis import (
     build_cleanup_plan,
     diff_snapshots,
@@ -21,9 +20,10 @@ from .errors import Conflict, DrillError, NotFound
 from .lsn import format_lsn, parse_lsn
 
 # Server-side guard: the drill service owns the SQLite file, so every request
-# is serialized behind this lock in addition to BEGIN IMMEDIATE.  Tests and
-# the crash-recovery path exercise the transactional guarantees directly.
-_WRITE_LOCK = threading.RLock()
+# (inventory edits, previews and the logical-slot drill) is serialized behind
+# this shared lock in addition to BEGIN IMMEDIATE.  Tests and the
+# crash-recovery path exercise the transactional guarantees directly.
+_WRITE_LOCK = db.WRITE_LOCK
 
 # Only a fresh preview can be applied; one attempt per preview.
 CONFIRMABLE_STATUSES = {"preview"}
@@ -52,6 +52,7 @@ def update_cluster_boundary(conn: sqlite3.Connection, lsn: str, *, actor: str = 
         row = conn.execute("SELECT wal_boundary_lsn FROM cluster WHERE id = 1").fetchone()
         before = int(row["wal_boundary_lsn"])
         new_value = parse_lsn(lsn)
+        drill.guard_cluster_forward(conn, new_value)
         conn.execute(
             "UPDATE cluster SET wal_boundary_lsn = ?, updated_at = ? WHERE id = 1",
             (new_value, now),
@@ -80,6 +81,7 @@ def create_slot(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
         existing = conn.execute("SELECT name FROM slots WHERE name = ?", (payload["name"],)).fetchone()
         if existing is not None:
             raise Conflict("slot_exists", f"槽 {payload['name']} 已存在")
+        drill.guard_slot_name_available(conn, payload["name"])
         _validate_slot_consistency(conn, payload)
         conn.execute(
             """
@@ -112,6 +114,7 @@ def update_slot(conn: sqlite3.Connection, name: str, patch: dict[str, Any]) -> d
         row = conn.execute("SELECT * FROM slots WHERE name = ?", (name,)).fetchone()
         if row is None:
             raise NotFound(f"槽 {name} 不存在")
+        drill.guard_slot_not_drill_managed(conn, name)
         merged = dict(row)
         for key, value in patch.items():
             if key in {"restart_lsn", "confirmed_flush_lsn"} and value is not None:
@@ -149,6 +152,7 @@ def delete_slot_direct(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM slots WHERE name = ?", (name,)).fetchone()
         if row is None:
             raise NotFound(f"槽 {name} 不存在")
+        drill.guard_slot_not_drill_managed(conn, name)
         if row["active"]:
             raise Conflict("slot_active", "槽仍为 active，不能删除")
         if not row["disabled"]:
@@ -198,6 +202,7 @@ def create_subscription(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
             ).fetchone()
             if slot is None:
                 raise Conflict("slot_missing", f"槽 {payload['slot_name']} 不存在")
+            drill.guard_slot_not_drill_managed(conn, payload["slot_name"])
         conn.execute(
             """
             INSERT INTO subscriptions (name, slot_name, status, confirmed_lsn, note, updated_at)
@@ -258,6 +263,7 @@ def update_subscription(conn: sqlite3.Connection, name: str, patch: dict[str, An
             slot = conn.execute("SELECT name FROM slots WHERE name = ?", (merged["slot_name"],)).fetchone()
             if slot is None:
                 raise Conflict("slot_missing", f"槽 {merged['slot_name']} 不存在")
+            drill.guard_slot_not_drill_managed(conn, merged["slot_name"])
         conn.execute(
             """
             UPDATE subscriptions SET slot_name = ?, status = ?, confirmed_lsn = ?, note = ?, updated_at = ?

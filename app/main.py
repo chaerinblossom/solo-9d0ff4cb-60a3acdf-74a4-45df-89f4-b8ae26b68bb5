@@ -9,13 +9,15 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from . import db, services
+from . import db, drill, services
 from .analysis import build_inventory_view, load_snapshot, pending_cleanup_map
 from .config import Settings
 from .errors import Conflict, DrillError
 from .lsn import format_lsn
 from .schemas import (
     ClusterUpdate,
+    DrillFeedbackRequest,
+    DrillXactRequest,
     PauseSubscriptionRequest,
     PreviewConfirmRequest,
     PreviewRequest,
@@ -56,6 +58,7 @@ async def lifespan(application: FastAPI):
             db.seed(conn, reset=False)
         recovered = services.recover_interrupted(conn)
         application.state.recovered = recovered
+        drill.reconcile_on_startup(conn)
     finally:
         db.close(conn)
     yield
@@ -72,6 +75,11 @@ app = FastAPI(
         {"name": "演练入口", "description": "开始前先看 GET /api/inventory；本页可直接点 Try it out 操作。"},
         {"name": "库存录入", "description": "录入/修正 WAL 边界、复制槽与订阅确认位点。"},
         {"name": "槽清理", "description": "预览 → 确认。确认需回传预览指纹；任何漂移整次拒绝。"},
+        {
+            "name": "逻辑槽事务演练",
+            "description": "排查长事务拖住逻辑槽 restart_lsn：开演 → 录入首条变更/提交/回滚 → "
+            "订阅反馈确认 → 库存标出阻塞事务。演练期间原库存接口拒绝改写演练槽、绑订阅或回拨边界。",
+        },
         {"name": "故障注入", "description": "注入订阅停顿/恢复、清理失败、提交前崩溃，用于演练演示。"},
         {"name": "状态", "description": "查询占用来源、待清理状态、阻断原因与事件流。"},
     ],
@@ -240,6 +248,74 @@ def confirm_preview(
     发生变化，整次拒绝：不删除任何槽，返回 409 与逐字段差异。
     """
     return services.confirm_with_faults(conn, preview_id, payload.fingerprint, payload.note)
+
+
+# ---------------------------------------------------------------------------
+# Logical-slot long-transaction drill
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/drill/start", status_code=201, tags=["逻辑槽事务演练"])
+def drill_start(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """开始演练：创建唯一一个未绑订阅的活跃逻辑槽。
+
+    槽的保留起点（restart_lsn）与确认位点（confirmed_flush_lsn）都精确
+    落在当前 WAL 边界上。
+    """
+    return drill.start_drill(conn)
+
+
+@app.post("/api/drill/transactions/{xid}/change", status_code=201, tags=["逻辑槽事务演练"])
+def drill_change(
+    xid: str, payload: DrillXactRequest, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """录入事务首条变更：记录事务编号与 LSN，WAL 边界随之推进。"""
+    if xid != payload.xid:
+        raise Conflict("xid_mismatch", "路径中的 xid 与请求体不一致", path=xid, body=payload.xid)
+    return drill.record_change(conn, payload.xid, payload.note)
+
+
+@app.post("/api/drill/transactions/{xid}/commit", status_code=201, tags=["逻辑槽事务演练"])
+def drill_commit(
+    xid: str, payload: DrillXactRequest, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """提交事务：记录提交 LSN（越过当前边界，边界推进）。"""
+    if xid != payload.xid:
+        raise Conflict("xid_mismatch", "路径中的 xid 与请求体不一致", path=xid, body=payload.xid)
+    return drill.commit_xact(conn, payload.xid, payload.note)
+
+
+@app.post("/api/drill/transactions/{xid}/abort", status_code=201, tags=["逻辑槽事务演练"])
+def drill_abort(
+    xid: str, payload: DrillXactRequest, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """回滚事务：记录回滚 LSN；回滚后该事务不再拖住保留位点。"""
+    if xid != payload.xid:
+        raise Conflict("xid_mismatch", "路径中的 xid 与请求体不一致", path=xid, body=payload.xid)
+    return drill.abort_xact(conn, payload.xid, payload.note)
+
+
+@app.post("/api/drill/feedback", tags=["逻辑槽事务演练"])
+def drill_feedback(
+    payload: DrillFeedbackRequest, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """订阅反馈：确认位点只能前进到已有的提交位点。"""
+    return drill.feedback(conn, payload.confirmed_flush_lsn, payload.note)
+
+
+@app.get("/api/drill", tags=["逻辑槽事务演练", "状态"])
+def drill_read(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """演练全量状态：事务表、保留起点、阻塞事务与最近记录（审计流，不参与计算）。"""
+    return drill.drill_state(conn)
+
+
+@app.post("/api/drill/finish", tags=["逻辑槽事务演练"])
+def drill_finish(
+    force: bool = Query(default=False, description="true 时即使存在 open 事务也强制结束"),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    """结束演练并删除演练槽；默认要求所有事务已结束。"""
+    return drill.finish_drill(conn, force=force)
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +516,32 @@ DEMO_HTML = r"""<!doctype html>
   </section>
 
   <section class="wide">
+    <h2>2b. 逻辑槽长事务演练（未绑订阅的活跃逻辑槽）</h2>
+    <div class="row">
+      <button class="primary" onclick="drillStart()">开始演练</button>
+      <button onclick="drillFinish(false)">结束演练</button>
+      <button class="danger" onclick="drillFinish(true)">强制结束</button>
+      <button onclick="drillRefresh()">刷新演练状态</button>
+    </div>
+    <div class="row">
+      <label>事务编号 <input id="drillXid" size="10" value="1001"></label>
+      <button onclick="drillChange()">录入首条变更</button>
+      <button onclick="drillCommit()">提交</button>
+      <button class="danger" onclick="drillAbort()">回滚</button>
+    </div>
+    <div class="row">
+      <label>确认位点 <input id="drillFeedbackLsn" size="14" placeholder="0/2300000"></label>
+      <button onclick="drillFeedback()">订阅反馈确认</button>
+      <span class="muted">只能确认到已有的提交位点，且只能前进</span>
+    </div>
+    <div id="drillBox" class="muted">演练未开始。</div>
+    <p class="muted" style="margin:10px 0 0">
+      推荐路径：开始 → 长事务 1001 录入首条变更（不结束）→ 1002 变更+提交 →
+      用 1002 的提交位点做反馈确认 → 库存显示 1001 拖住 restart_lsn → 回滚 1001 → 保留点追平。
+    </p>
+  </section>
+
+  <section class="wide">
     <h2>3. 预览 / 结果</h2>
     <div id="previewBox" class="muted">尚未生成预览。</div>
   </section>
@@ -605,7 +707,61 @@ async function resetDemo() {
   currentPreview = null; $('previewBox').textContent = '演示数据已重置。';
   await loadInventory();
 }
+
+// ---- logical-slot long-transaction drill ----
+function renderDrill(d) {
+  if (!d || d.active === false) { $('drillBox').innerHTML = '<span class="muted">演练未开始。</span>'; return; }
+  const r = d.retention;
+  const blockers = r.blocking_xacts.length
+    ? r.blocking_xacts.map(x => `<span class="pill bad">${esc(x.xid)} (${esc(x.status)})</span>`).join(' ')
+    : '<span class="pill ok">无阻塞事务</span>';
+  $('drillBox').innerHTML = `
+    <div class="row">槽 <code>${esc(d.slot_name)}</code> · 边界 <code>${esc(d.wal_boundary_lsn)}</code>
+      · restart <code>${esc(d.slot.restart_lsn)}</code> · confirmed
+      <code>${esc(d.slot.confirmed_flush_lsn)}</code> · 保留 <strong>${esc(r.retained_human)}</strong></div>
+    <div class="row">阻塞事务：${blockers}（open ${r.open_count} / 未确认提交 ${r.unconfirmed_committed_count}）</div>
+    <table><thead><tr><th>xid</th><th>状态</th><th>首条变更 LSN</th><th>提交 LSN</th></tr></thead><tbody>
+    ${d.transactions.map(t => `<tr><td>${esc(t.xid)}</td><td>${esc(t.status)}</td>
+      <td><code>${esc(t.first_change_lsn)}</code></td>
+      <td><code>${esc(t.commit_lsn || '—')}</code></td></tr>`).join('')}
+    </tbody></table>`;
+  const committed = d.transactions.filter(t => t.status === 'committed');
+  if (committed.length) $('drillFeedbackLsn').value = committed[committed.length - 1].commit_lsn;
+}
+async function drillRefresh() {
+  const { data } = await api('GET', '/api/drill');
+  renderDrill(data);
+  await loadInventory();
+}
+async function drillStart() { await api('POST', '/api/drill/start'); await drillRefresh(); }
+async function drillFinish(force) {
+  await api('POST', `/api/drill/finish?force=${force}`);
+  await drillRefresh();
+}
+function drillXidValue() { return $('drillXid').value.trim() || '1001'; }
+async function drillChange() {
+  const xid = drillXidValue();
+  await api('POST', `/api/drill/transactions/${encodeURIComponent(xid)}/change`, { xid });
+  await drillRefresh();
+}
+async function drillCommit() {
+  const xid = drillXidValue();
+  await api('POST', `/api/drill/transactions/${encodeURIComponent(xid)}/commit`, { xid });
+  await drillRefresh();
+}
+async function drillAbort() {
+  const xid = drillXidValue();
+  await api('POST', `/api/drill/transactions/${encodeURIComponent(xid)}/abort`, { xid });
+  await drillRefresh();
+}
+async function drillFeedback() {
+  const confirmed_flush_lsn = $('drillFeedbackLsn').value.trim();
+  if (!confirmed_flush_lsn) return log('请填入提交位点', {});
+  await api('POST', '/api/drill/feedback', { confirmed_flush_lsn });
+  await drillRefresh();
+}
 loadInventory();
+drillRefresh();
 </script>
 </body>
 </html>

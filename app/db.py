@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from typing import Iterator
 
 from . import clock
 from .config import Settings
+
+# Single-process write serialization shared by every write path (inventory
+# edits, previews and the logical-slot drill).  SQLite's BEGIN IMMEDIATE is the
+# durable guarantee; this lock keeps request handling deterministic in-process.
+WRITE_LOCK = threading.RLock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cluster (
@@ -27,6 +33,7 @@ CREATE TABLE IF NOT EXISTS slots (
     plugin TEXT,
     note TEXT,
     updated_at INTEGER NOT NULL,
+    drill_managed INTEGER NOT NULL DEFAULT 0 CHECK (drill_managed IN (0, 1)),
     CHECK (NOT (active = 1 AND disabled = 1)),
     CHECK (slot_type = 'physical' OR confirmed_flush_lsn IS NOT NULL)
 );
@@ -78,6 +85,51 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_at ON events(at DESC);
+
+-- ---------------------------------------------------------------------------
+-- Logical-slot long-transaction drill
+--
+-- A drill owns exactly one active logical slot that is never bound to a
+-- subscription.  Its restart_lsn / confirmed_flush_lsn are recomputed from
+-- transaction metadata: restart = min(confirmed_flush, first change of every
+-- open txn or committed-but-unconfirmed txn).  Retention is answered with
+-- aggregate queries, never by replaying the record stream.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS drill_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    slot_name TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    active INTEGER NOT NULL CHECK (active IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS drill_xacts (
+    xid TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'committed', 'aborted')),
+    first_change_lsn INTEGER NOT NULL CHECK (first_change_lsn >= 0),
+    commit_lsn INTEGER CHECK (commit_lsn >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (xid),
+    CHECK (status <> 'committed' OR commit_lsn IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_drill_xacts_status ON drill_xacts(status);
+
+CREATE TABLE IF NOT EXISTS drill_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lsn INTEGER NOT NULL CHECK (lsn >= 0),
+    -- WAL record stream: one row per entered change/commit/abort.  Subscriber
+    -- feedback lands on an existing commit LSN and is kept in the event stream.
+    record_type TEXT NOT NULL CHECK (record_type IN ('change', 'commit', 'abort')),
+    xid TEXT,
+    at INTEGER NOT NULL,
+    note TEXT,
+    UNIQUE (lsn)
+);
+
+CREATE INDEX IF NOT EXISTS idx_drill_records_lsn ON drill_records(lsn);
+CREATE INDEX IF NOT EXISTS idx_drill_records_xid ON drill_records(xid);
 """
 
 
@@ -102,6 +154,21 @@ def connect(settings: Settings) -> sqlite3.Connection:
 def initialize(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate_columns(conn)
+
+
+def _migrate_columns(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the first release to older databases."""
+    slot_columns = {row["name"] for row in conn.execute("PRAGMA table_info(slots)").fetchall()}
+    if "drill_managed" not in slot_columns:
+        conn.execute("ALTER TABLE slots ADD COLUMN drill_managed INTEGER NOT NULL DEFAULT 0")
+
+
+def reset_drill_tables(conn: sqlite3.Connection) -> None:
+    """Remove every row owned by the logical-slot drill (used by finish/reset)."""
+    conn.execute("DELETE FROM drill_records")
+    conn.execute("DELETE FROM drill_xacts")
+    conn.execute("DELETE FROM drill_state")
 
 
 def close(conn: sqlite3.Connection) -> None:
@@ -256,6 +323,7 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> None:
             conn.execute("DELETE FROM slots")
             conn.execute("DELETE FROM demo_state")
             conn.execute("DELETE FROM cluster")
+            reset_drill_tables(conn)
         else:
             # Normal startup: only seed a fresh database, never resurrect
             # slots an operator deliberately cleaned.  Existence of the
